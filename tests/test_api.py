@@ -93,6 +93,25 @@ class ApiTests(unittest.TestCase):
         with TestClient(app) as second_client:
             self.assertEqual(second_client.get("/incidents/" + item["id"]).json(), item)
 
+    def test_zero_trace_id_is_replaced(self):
+        response = self.client.get(
+            "/health",
+            headers={
+                "traceparent":
+                    "00-"
+                    + "0" * 32
+                    + "-"
+                    + "b" * 16
+                    + "-01"
+            }
+        )
+
+        trace_id = response.headers["x-request-id"]
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotEqual(trace_id, "0" * 32)
+        self.assertRegex(trace_id, r"^[a-f0-9]{32}$")
+
 
 if __name__ == "__main__":
     unittest.main()
