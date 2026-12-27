@@ -1,0 +1,9 @@
+apiVersion: 1
+providers:
+  - name: incident-api
+    type: file
+    folder: DevOps
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards

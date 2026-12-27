@@ -1,0 +1,110 @@
+name: DevSecOps CI-CD
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-test-scan-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Install and check backend length
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -c 'from pathlib import Path; n=len(Path("app.py").read_text().splitlines()); print(n); assert n < 150'
+          mkdir -p reports/zap
+      - name: Unit and integration tests
+        run: |
+          set -o pipefail
+          python -m unittest discover -s tests -v 2>&1 | tee reports/tests.txt
+      - name: SAST with Bandit
+        run: python -m bandit -r app.py -ll -ii -f json -o reports/bandit.json
+      - name: Build Docker image
+        run: docker build --pull -t incident-api:dev .
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: incident-api:dev
+          scan-type: image
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          format: json
+          output: reports/trivy.json
+          exit-code: "0"
+      - name: Trivy gate (critical findings)
+        run: python security/check_trivy.py reports/trivy.json
+      - name: Run disposable API and smoke test
+        run: |
+          docker network create incident-ci
+          docker run -d --name incident-api-ci --network incident-ci -p 127.0.0.1:8088:8000 incident-api:dev
+          set -o pipefail
+          python scripts/smoke_test.py 2>&1 | tee reports/docker-smoke.txt
+      - name: DAST with OWASP ZAP (isolated test container)
+        run: |
+          chmod 777 reports/zap
+          docker run --rm --network incident-ci -v "${{ github.workspace }}/reports/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable zap-api-scan.py -t http://incident-api-ci:8000/openapi.json -f openapi -I -J zap.json -r zap.html -T 10
+          python security/check_zap.py reports/zap/zap.json
+      - name: Save Docker logs and clean test network
+        if: always()
+        run: |
+          docker logs incident-api-ci > reports/docker-logs.txt 2>&1 || true
+          docker rm -f incident-api-ci || true
+          docker network rm incident-ci || true
+      - name: Create ephemeral Kind cluster
+        uses: helm/kind-action@v1.15.2
+        with:
+          cluster_name: incident-ci
+      - name: Deploy and verify Kubernetes
+        run: |
+          kind load docker-image incident-api:dev --name incident-ci
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/pvc.yaml -f k8s/deployment.yaml -f k8s/service.yaml
+          kubectl rollout status deployment/incident-api -n incident-academic --timeout=180s
+          kubectl get all,pvc -n incident-academic | tee reports/kubernetes.txt
+          kubectl port-forward -n incident-academic svc/incident-api 8088:8000 > reports/port-forward.txt 2>&1 &
+          PF_PID=$!
+          trap 'kill "$PF_PID" 2>/dev/null || true' EXIT
+          set -o pipefail
+          python scripts/smoke_test.py 2>&1 | tee reports/k8s-smoke.txt
+      - name: Kubernetes diagnostics
+        if: always()
+        run: |
+          kubectl get pods,pvc -n incident-academic -o wide > reports/k8s-pods.txt 2>&1 || true
+          kubectl logs -n incident-academic deployment/incident-api > reports/k8s-logs.txt 2>&1 || true
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: devsecops-evidence
+          path: reports/
+          if-no-files-found: warn
+      - name: Log in to GHCR (main only)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the tested image (main only)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker tag incident-api:dev "$IMAGE:$GITHUB_SHA"
+          docker tag incident-api:dev "$IMAGE:latest"
+          docker push "$IMAGE:$GITHUB_SHA"
+          docker push "$IMAGE:latest"

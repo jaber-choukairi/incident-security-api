@@ -1,0 +1,244 @@
+{
+  "info": {
+    "name": "Security Incident API – DevOps",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Run all requests in order against your local/test instance."
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8088"
+    },
+    {
+      "key": "incidentId",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "01 Health",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{baseUrl}}/health"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+              "pm.test(\"Trace ID\", () => pm.expect(pm.response.headers.get(\"X-Request-ID\")).to.match(/^[a-f0-9]{32}$/));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "02 Create incident",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": "{{baseUrl}}/incidents",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"title\": \"Postman test\",\n  \"description\": \"Temporary demo incident\",\n  \"severity\": \"HIGH\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Status 201\", () => pm.response.to.have.status(201));",
+              "pm.test(\"Trace ID\", () => pm.expect(pm.response.headers.get(\"X-Request-ID\")).to.match(/^[a-f0-9]{32}$/));",
+              "pm.collectionVariables.set(\"incidentId\", pm.response.json().id);"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "03 List incidents",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{baseUrl}}/incidents"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+              "pm.test(\"Trace ID\", () => pm.expect(pm.response.headers.get(\"X-Request-ID\")).to.match(/^[a-f0-9]{32}$/));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "04 Read incident",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{baseUrl}}/incidents/{{incidentId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+              "pm.test(\"Trace ID\", () => pm.expect(pm.response.headers.get(\"X-Request-ID\")).to.match(/^[a-f0-9]{32}$/));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "05 Resolve incident",
+      "request": {
+        "method": "PATCH",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": "{{baseUrl}}/incidents/{{incidentId}}",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"status\": \"RESOLVED\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+              "pm.test(\"Trace ID\", () => pm.expect(pm.response.headers.get(\"X-Request-ID\")).to.match(/^[a-f0-9]{32}$/));",
+              "pm.test(\"Resolved\", () => pm.expect(pm.response.json().status).to.eql(\"RESOLVED\"));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "06 Invalid input",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": "{{baseUrl}}/incidents",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"title\": \"\",\n  \"severity\": \"NOT_VALID\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Status 422\", () => pm.response.to.have.status(422));",
+              "pm.test(\"Trace ID\", () => pm.expect(pm.response.headers.get(\"X-Request-ID\")).to.match(/^[a-f0-9]{32}$/));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "07 Metrics",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{baseUrl}}/metrics"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+              "pm.test(\"Trace ID\", () => pm.expect(pm.response.headers.get(\"X-Request-ID\")).to.match(/^[a-f0-9]{32}$/));",
+              "pm.test(\"Metrics present\", () => pm.expect(pm.response.text()).to.include(\"http_requests_total\"));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "08 Delete temporary incident",
+      "request": {
+        "method": "DELETE",
+        "header": [],
+        "url": "{{baseUrl}}/incidents/{{incidentId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Status 204\", () => pm.response.to.have.status(204));",
+              "pm.test(\"Trace ID\", () => pm.expect(pm.response.headers.get(\"X-Request-ID\")).to.match(/^[a-f0-9]{32}$/));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "09 Check deleted",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{baseUrl}}/incidents/{{incidentId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Status 404\", () => pm.response.to.have.status(404));",
+              "pm.test(\"Trace ID\", () => pm.expect(pm.response.headers.get(\"X-Request-ID\")).to.match(/^[a-f0-9]{32}$/));"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
