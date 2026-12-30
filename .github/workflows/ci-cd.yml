@@ -1,21 +1,27 @@
 name: DevSecOps CI-CD
+
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
+
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  build-test-scan-deploy:
+  tests-sast:
+    name: Tests & SAST
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    permissions:
-      contents: read
-      packages: write
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -23,19 +29,49 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
+
       - name: Install and check backend length
         run: |
+          mkdir -p reports
           python -m pip install -r requirements-dev.txt
           python -c 'from pathlib import Path; n=len(Path("app.py").read_text().splitlines()); print(n); assert n < 150'
-          mkdir -p reports/zap
+
       - name: Unit and integration tests
         run: |
           set -o pipefail
           python -m unittest discover -s tests -v 2>&1 | tee reports/tests.txt
+
       - name: SAST with Bandit
         run: python -m bandit -r app.py -ll -ii -f json -o reports/bandit.json
+
+      - name: Upload test and SAST evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-tests-sast
+          path: reports/
+          if-no-files-found: warn
+
+  build-security:
+    name: Build & Security
+    needs: tests-sast
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Prepare report folders
+        run: mkdir -p reports/zap
+
       - name: Build Docker image
-        run: docker build --pull -t incident-api:dev .
+        run: |
+          docker build --pull -t incident-api:dev .
+          docker image inspect --format '{{.Id}}' incident-api:dev
+
       - name: Scan image with Trivy
         uses: aquasecurity/trivy-action@v0.36.0
         with:
@@ -46,29 +82,83 @@ jobs:
           format: json
           output: reports/trivy.json
           exit-code: "0"
+
       - name: Trivy gate (critical findings)
         run: python security/check_trivy.py reports/trivy.json
+
       - name: Run disposable API and smoke test
         run: |
           docker network create incident-ci
           docker run -d --name incident-api-ci --network incident-ci -p 127.0.0.1:8088:8000 incident-api:dev
           set -o pipefail
           python scripts/smoke_test.py 2>&1 | tee reports/docker-smoke.txt
+
       - name: DAST with OWASP ZAP (isolated test container)
         run: |
           chmod 777 reports/zap
-          docker run --rm --network incident-ci -v "${{ github.workspace }}/reports/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable zap-api-scan.py -t http://incident-api-ci:8000/openapi.json -f openapi -I -J zap.json -r zap.html -T 10
+          docker run --rm --network incident-ci -v "$GITHUB_WORKSPACE/reports/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable zap-api-scan.py -t http://incident-api-ci:8000/openapi.json -f openapi -I -J zap.json -r zap.html -T 10
           python security/check_zap.py reports/zap/zap.json
+
       - name: Save Docker logs and clean test network
         if: always()
         run: |
+          mkdir -p reports
           docker logs incident-api-ci > reports/docker-logs.txt 2>&1 || true
           docker rm -f incident-api-ci || true
           docker network rm incident-ci || true
+
+      - name: Upload security evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-build-security
+          path: reports/
+          if-no-files-found: warn
+
+      - name: Save the scanned and tested Docker image
+        run: |
+          docker save incident-api:dev | gzip -1 > incident-image.tar.gz
+
+      - name: Transfer Docker image to deployment and publication jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: incident-api-image
+          path: incident-image.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  deploy-kubernetes:
+    name: Kubernetes Deployment
+    needs: build-security
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Prepare report folder
+        run: mkdir -p reports
+
+      - name: Download the tested Docker image
+        uses: actions/download-artifact@v4
+        with:
+          name: incident-api-image
+          path: image
+
+      - name: Load Docker image
+        run: |
+          docker load -i image/incident-image.tar.gz
+          docker image inspect --format '{{.Id}}' incident-api:dev
+
       - name: Create ephemeral Kind cluster
         uses: helm/kind-action@v1.15.2
         with:
           cluster_name: incident-ci
+
       - name: Deploy and verify Kubernetes
         run: |
           kind load docker-image incident-api:dev --name incident-ci
@@ -81,30 +171,62 @@ jobs:
           trap 'kill "$PF_PID" 2>/dev/null || true' EXIT
           set -o pipefail
           python scripts/smoke_test.py 2>&1 | tee reports/k8s-smoke.txt
+
       - name: Kubernetes diagnostics
         if: always()
         run: |
+          mkdir -p reports
           kubectl get pods,pvc -n incident-academic -o wide > reports/k8s-pods.txt 2>&1 || true
           kubectl logs -n incident-academic deployment/incident-api > reports/k8s-logs.txt 2>&1 || true
-      - name: Upload evidence
+
+      - name: Upload Kubernetes evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: devsecops-evidence
+          name: evidence-kubernetes
           path: reports/
           if-no-files-found: warn
-      - name: Log in to GHCR (main only)
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+
+      - name: Delete ephemeral Kind cluster
+        if: always()
+        run: |
+          if command -v kind >/dev/null 2>&1; then
+            kind delete cluster --name incident-ci
+          fi
+
+  publish-image:
+    name: Publish Image to GHCR
+    needs: [build-security, deploy-kubernetes]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download the tested Docker image
+        uses: actions/download-artifact@v4
+        with:
+          name: incident-api-image
+          path: image
+
+      - name: Load the exact tested image
+        run: |
+          docker load -i image/incident-image.tar.gz
+          docker image inspect --format '{{.Id}}' incident-api:dev
+
+      - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish the tested image (main only)
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+
+      - name: Publish the tested image
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker tag incident-api:dev "$IMAGE:$GITHUB_SHA"
           docker tag incident-api:dev "$IMAGE:latest"
           docker push "$IMAGE:$GITHUB_SHA"
           docker push "$IMAGE:latest"
+          echo "Published: $IMAGE:$GITHUB_SHA"
